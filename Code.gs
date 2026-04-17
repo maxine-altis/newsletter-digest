@@ -12,9 +12,19 @@ const CONFIG = {
 };
 
 function getRecipientEmail() {
-  var email = Session.getActiveUser().getEmail();
+  // getEffectiveUser is reliable in time-based triggers on Workspace domains;
+  // getActiveUser works in manual runs but can return empty in triggers.
+  // Script property RECIPIENT_EMAIL is the last-resort fallback.
+  var email = '';
+  try { email = Session.getEffectiveUser().getEmail(); } catch (_) {}
   if (!email) {
-    throw new Error('Could not determine recipient email from Session.getActiveUser(). Ensure the script is authorized.');
+    try { email = Session.getActiveUser().getEmail(); } catch (_) {}
+  }
+  if (!email) {
+    email = PropertiesService.getScriptProperties().getProperty('RECIPIENT_EMAIL') || '';
+  }
+  if (!email) {
+    throw new Error('Could not determine recipient email. Set RECIPIENT_EMAIL in Script Properties as a fallback.');
   }
   return email;
 }
