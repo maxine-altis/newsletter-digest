@@ -8,7 +8,8 @@ const CONFIG = {
   MAX_BODY_CHARS: 18000,
   MAX_TOKENS: 8192,
   TRIGGER_HOUR: 7, // 7-8 AM local window
-  TIMEZONE: 'America/New_York'
+  TIMEZONE: 'America/New_York',
+  PARALLEL_CALLS: 5 // concurrent Claude requests per batch
 };
 
 function getRecipientEmail() {
@@ -57,30 +58,21 @@ function main() {
 
   Logger.log('Found ' + results.length + ' newsletters. Summarizing...');
 
-  var summaries = [];
-  for (var i = 0; i < results.length; i++) {
-    var permalink = '';
-    var originalSubject = '';
-    try { permalink = results[i].thread.getPermalink(); } catch (_) {}
-    try { originalSubject = results[i].message.getSubject() || ''; } catch (_) {}
-    try {
-      var summary = summarizeOne(results[i].message);
-      summary.email_link = permalink;
-      summary.tagline = originalSubject;
-      summaries.push(summary);
-    } catch (e) {
-      Logger.log('Error summarizing "' + originalSubject + '": ' + e.message);
-      summaries.push({
-        name: originalSubject,
-        sender: results[i].message.getFrom(),
-        author_or_edition: '',
-        email_link: permalink,
-        tagline: originalSubject,
-        items: [],
-        skippable: true,
-        skip_reason: 'Error during summarization'
-      });
-    }
+  var summaries = summarizeAll(results);
+
+  // If every newsletter failed, the API itself is broken (no credits, bad key,
+  // retired model). Send an alert with the real error instead of a digest full
+  // of "Error during summarization", and leave the newsletters unread.
+  var failed = summaries.filter(function(s) { return s._error; });
+  if (failed.length === summaries.length) {
+    sendDigest(
+      '<p><strong>The Reading Brief could not summarize any of today\'s ' + summaries.length
+        + ' newsletters.</strong> Newsletters were left unread.</p>'
+        + '<p>Claude API error:</p><pre style="white-space: pre-wrap;">' + esc(failed[0]._error) + '</pre>',
+      '\u26a0\ufe0f Reading Brief failed \u2014 ' + Utilities.formatDate(now, CONFIG.TIMEZONE, 'MMMM d, yyyy')
+    );
+    Logger.log('All summaries failed. Sent alert. First error: ' + failed[0]._error);
+    return;
   }
 
   summaries = deduplicateSummaries(summaries);
@@ -121,8 +113,69 @@ function searchNewsletters(afterDate) {
   return results;
 }
 
-// ── Summarize One Newsletter ────────────────────────────────────────────────
+// ── Summarize All Newsletters (parallel) ────────────────────────────────────
+// Claude calls run in parallel batches via UrlFetchApp.fetchAll. Sequential
+// calls for 15-20 newsletters ran past Apps Script's 6-minute limit, which
+// kills the run silently and no digest goes out.
+function summarizeAll(results) {
+  var jobs = [];
+  for (var i = 0; i < results.length; i++) {
+    var job = { permalink: '', subject: '', from: '', summary: null, prompt: null };
+    try { job.permalink = results[i].thread.getPermalink(); } catch (_) {}
+    try { job.subject = results[i].message.getSubject() || ''; } catch (_) {}
+    try { job.from = results[i].message.getFrom(); } catch (_) {}
+    try {
+      var prep = prepareSummary(results[i].message);
+      if (prep.prompt) job.prompt = prep.prompt; else job.summary = prep.summary;
+    } catch (e) {
+      job.summary = errorSummary(job, e.message);
+    }
+    jobs.push(job);
+  }
+
+  var pending = jobs.filter(function(j) { return j.prompt; });
+  for (var b = 0; b < pending.length; b += CONFIG.PARALLEL_CALLS) {
+    var batch = pending.slice(b, b + CONFIG.PARALLEL_CALLS);
+    var outcomes = callClaudeMany(batch.map(function(j) { return j.prompt; }));
+    for (var k = 0; k < batch.length; k++) {
+      if (outcomes[k].error) {
+        Logger.log('Error summarizing "' + batch[k].subject + '": ' + outcomes[k].error);
+        batch[k].summary = errorSummary(batch[k], outcomes[k].error);
+      } else {
+        batch[k].summary = parseSummary(outcomes[k].text, batch[k].subject, batch[k].from);
+      }
+    }
+  }
+
+  return jobs.map(function(j) {
+    j.summary.email_link = j.permalink;
+    j.summary.tagline = j.subject;
+    return j.summary;
+  });
+}
+
+function errorSummary(job, message) {
+  return {
+    name: job.subject,
+    sender: job.from,
+    author_or_edition: '',
+    items: [],
+    skippable: true,
+    skip_reason: 'Error during summarization: ' + String(message).substring(0, 200),
+    _error: String(message)
+  };
+}
+
+// Single-newsletter path, kept for catchup functions.
 function summarizeOne(message) {
+  var prep = prepareSummary(message);
+  if (!prep.prompt) return prep.summary;
+  return parseSummary(callClaude(prep.prompt), message.getSubject(), message.getFrom());
+}
+
+// ── Build the summary prompt for one newsletter ─────────────────────────────
+// Returns {prompt} or, for empty bodies, {summary} with no API call needed.
+function prepareSummary(message) {
   var from = message.getFrom();
   var subject = message.getSubject();
   var body = message.getPlainBody() || '';
@@ -142,13 +195,13 @@ function summarizeOne(message) {
   }
 
   if (body.trim().length < 20) {
-    return {
+    return { summary: {
       name: subject,
       sender: from,
       items: [],
       skippable: true,
       skip_reason: 'Empty or unreadable content'
-    };
+    } };
   }
 
   var prompt = 'Summarize this newsletter email. Return ONLY valid JSON, no markdown fences.\n\n'
@@ -190,8 +243,10 @@ function summarizeOne(message) {
     + '- NEVER mark opinion/analysis newsletters as skippable. Always summarize their arguments.\n\n'
     + 'Return ONLY the JSON object.';
 
-  var text = callClaude(prompt);
+  return { prompt: prompt };
+}
 
+function parseSummary(text, subject, from) {
   try {
     var cleaned = text.trim();
     // Strip code fences if Claude included them
@@ -501,49 +556,71 @@ function markAsRead(threads) {
 }
 
 // ── Claude API ──────────────────────────────────────────────────────────────
-function callClaude(userPrompt) {
-  var apiKey = PropertiesService.getScriptProperties().getProperty('ANTHROPIC_API_KEY');
-  if (!apiKey) {
-    throw new Error('ANTHROPIC_API_KEY not set. Go to Project Settings > Script Properties.');
-  }
-
-  var payload = {
-    model: CONFIG.MODEL,
-    max_tokens: CONFIG.MAX_TOKENS,
-    messages: [
-      { role: 'user', content: userPrompt }
-    ]
-  };
-
-  var options = {
+function claudeRequest(userPrompt, apiKey) {
+  return {
+    url: CONFIG.API_URL,
     method: 'post',
     contentType: 'application/json',
     headers: {
       'x-api-key': apiKey,
       'anthropic-version': '2023-06-01'
     },
-    payload: JSON.stringify(payload),
+    payload: JSON.stringify({
+      model: CONFIG.MODEL,
+      max_tokens: CONFIG.MAX_TOKENS,
+      messages: [{ role: 'user', content: userPrompt }]
+    }),
     muteHttpExceptions: true
   };
+}
 
-  var response = UrlFetchApp.fetch(CONFIG.API_URL, options);
-  var status = response.getResponseCode();
+function getApiKey() {
+  var apiKey = PropertiesService.getScriptProperties().getProperty('ANTHROPIC_API_KEY');
+  if (!apiKey) {
+    throw new Error('ANTHROPIC_API_KEY not set. Go to Project Settings > Script Properties.');
+  }
+  return apiKey;
+}
 
-  if (status !== 200) {
-    // Retry once on 529 (overloaded) or 500
-    if (status === 529 || status === 500) {
-      Logger.log('Got ' + status + ', retrying in 5s...');
-      Utilities.sleep(5000);
-      response = UrlFetchApp.fetch(CONFIG.API_URL, options);
-      status = response.getResponseCode();
-    }
-    if (status !== 200) {
-      throw new Error('Claude API ' + status + ': ' + response.getContentText());
-    }
+function isRetryable(status) {
+  return status === 429 || status === 500 || status === 529;
+}
+
+// Parallel calls. Returns [{text} | {error}] in prompt order. Retries
+// overloaded/rate-limited responses once.
+function callClaudeMany(prompts) {
+  var apiKey = getApiKey();
+  var requests = prompts.map(function(p) { return claudeRequest(p, apiKey); });
+  var responses = UrlFetchApp.fetchAll(requests);
+
+  var retryIdx = [];
+  for (var i = 0; i < responses.length; i++) {
+    if (isRetryable(responses[i].getResponseCode())) retryIdx.push(i);
+  }
+  if (retryIdx.length > 0) {
+    Logger.log('Retrying ' + retryIdx.length + ' call(s) in 10s...');
+    Utilities.sleep(10000);
+    var retried = UrlFetchApp.fetchAll(retryIdx.map(function(i) { return requests[i]; }));
+    for (var r = 0; r < retryIdx.length; r++) responses[retryIdx[r]] = retried[r];
   }
 
-  var data = JSON.parse(response.getContentText());
-  return data.content[0].text;
+  return responses.map(function(resp) {
+    var status = resp.getResponseCode();
+    if (status !== 200) {
+      return { error: 'Claude API ' + status + ': ' + resp.getContentText() };
+    }
+    try {
+      return { text: JSON.parse(resp.getContentText()).content[0].text };
+    } catch (e) {
+      return { error: 'Unreadable Claude response: ' + e.message };
+    }
+  });
+}
+
+function callClaude(userPrompt) {
+  var out = callClaudeMany([userPrompt])[0];
+  if (out.error) throw new Error(out.error);
+  return out.text;
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -598,4 +675,69 @@ function setupTrigger() {
 
   Logger.log('Trigger created: daily at ~' + CONFIG.TRIGGER_HOUR + ':00 ET. '
            + 'Weekend runs exit early in main().');
+}
+
+// ── One-time catchup: April 16 ─────────────────────────────────────────────
+// Delete this function after running it once.
+function catchupApril16() {
+  var afterDate  = new Date('2026-04-16T04:00:00Z'); // Apr 16, 00:00 ET
+  var beforeDate = new Date('2026-04-17T04:00:00Z'); // Apr 17, 00:00 ET
+
+  var dateStr = Utilities.formatDate(afterDate, CONFIG.TIMEZONE, 'yyyy/MM/dd');
+  var query = 'label:' + CONFIG.LABEL + ' after:' + dateStr;
+  Logger.log('Catchup query: ' + query);
+
+  var threads = GmailApp.search(query);
+  var results = [];
+  var cutoffStart = afterDate.getTime();
+  var cutoffEnd   = beforeDate.getTime();
+
+  for (var i = 0; i < threads.length; i++) {
+    var messages = threads[i].getMessages();
+    var latest = messages[messages.length - 1];
+    var msgTime = latest.getDate().getTime();
+    if (msgTime >= cutoffStart && msgTime <= cutoffEnd) {
+      results.push({ message: latest, thread: threads[i] });
+    }
+  }
+
+  if (results.length === 0) {
+    Logger.log('No newsletters found for April 16.');
+    sendDigest('<p>No newsletters found for April 16.</p>',
+               '\ud83d\udcf0 Daily Reading Brief \u2014 April 16, 2026 (catchup)');
+    return;
+  }
+
+  Logger.log('Catchup: found ' + results.length + ' newsletters for April 16.');
+
+  var summaries = [];
+  for (var i = 0; i < results.length; i++) {
+    var permalink = '';
+    var originalSubject = '';
+    try { permalink = results[i].thread.getPermalink(); } catch (_) {}
+    try { originalSubject = results[i].message.getSubject() || ''; } catch (_) {}
+    try {
+      var summary = summarizeOne(results[i].message);
+      summary.email_link = permalink;
+      summary.tagline = originalSubject;
+      summaries.push(summary);
+    } catch (e) {
+      Logger.log('Error summarizing "' + originalSubject + '": ' + e.message);
+      summaries.push({
+        name: originalSubject, sender: results[i].message.getFrom(),
+        author_or_edition: '', email_link: permalink, tagline: originalSubject,
+        items: [], skippable: true, skip_reason: 'Error during summarization'
+      });
+    }
+  }
+
+  summaries = deduplicateSummaries(summaries);
+
+  var displayDate = new Date('2026-04-16T11:00:00Z');
+  var html = assembleDigest(summaries, null, displayDate);
+  var subject = '\ud83d\udcf0 Daily Reading Brief \u2014 April 16, 2026 (catchup)';
+  sendDigest(html, subject);
+  markAsRead(results.map(function(r) { return r.thread; }));
+
+  Logger.log('Catchup done. Sent digest with ' + summaries.length + ' newsletters.');
 }
